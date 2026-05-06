@@ -1,0 +1,453 @@
+---
+title: "Comparing Apples to Oranges? Measuring the Magnitude of Measurement Non-Invariance: A Tutorial"
+author: "Alex Miles"
+date: "May 2026"
+format:
+  pdf:
+    documentclass: article
+    geometry: "top=1in, bottom=1in, left=1in, right=1in"
+    fontsize: 11pt
+    keep-tex: false
+    number-sections: false
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+
+library(lavaan)
+library(semTools)
+library(dplyr)
+library(kableExtra)
+source("lavaan_edm.R")
+source("data/prepare_data.R")
+
+m_items   <- paste0("i", 1:5)
+els_clean <- els[, c("stu_id", "sample", "sex", "race", m_items)]
+names(els_clean)[names(els_clean) == "sex"] <- "male"
+els_clean <- els_clean[!is.na(els_clean$male), ]
+n_f <- sum(els_clean$male == "0")
+n_m <- sum(els_clean$male == "1")
+N   <- nrow(els_clean)
+
+els_mod <- '
+  math =~ i1 + i2 + i3 + i4 + i5
+  i1 ~~ i2
+  i2 ~~ i3
+'
+
+# Traditional MI sequence
+els_config <- cfa(els_mod, data = els_clean, group = "male",
+                  meanstructure = TRUE, missing = "FIML", se = "robust.mlr")
+els_metric <- cfa(els_mod, data = els_clean, group = "male",
+                  group.equal = "loadings",
+                  meanstructure = TRUE, missing = "FIML", se = "robust.mlr")
+els_scalar <- cfa(els_mod, data = els_clean, group = "male",
+                  group.equal = c("loadings", "intercepts"),
+                  meanstructure = TRUE, missing = "FIML", se = "robust.mlr")
+
+fm_config <- fitMeasures(els_config,
+                         c("chisq.scaled", "df.scaled", "cfi.robust", "rmsea.robust", "srmr"))
+fm_metric <- fitMeasures(els_metric,
+                         c("chisq.scaled", "df.scaled", "cfi.robust", "rmsea.robust", "srmr"))
+fm_scalar <- fitMeasures(els_scalar,
+                         c("chisq.scaled", "df.scaled", "cfi.robust", "rmsea.robust", "srmr"))
+
+lrt_mc <- lavTestLRT(els_config, els_metric, method = "satorra.bentler.2010")
+lrt_sm <- lavTestLRT(els_metric, els_scalar, method = "satorra.bentler.2010")
+
+dcfi_mc <- fm_metric["cfi.robust"] - fm_config["cfi.robust"]
+dcfi_sm <- fm_scalar["cfi.robust"] - fm_metric["cfi.robust"]
+
+# Item-level dMACS from configural model (for text reference)
+dmacs_config <- lavaan_edm_dmacs(els_config, refGroup = 1, focGroup = 2)
+
+# ── Table 5 setup (marker-anchored, complete-case MLR) ────────────────────────
+els_cc <- els_clean[complete.cases(els_clean[, m_items]), ]
+marker <- "i1"
+non_m  <- m_items[m_items != marker]
+
+compute_nci <- function(fit) {
+  fm    <- fitMeasures(fit)
+  f_hat <- max(fm["chisq.scaled"] - fm["df.scaled"], 0) / lavInspect(fit, "ntotal")
+  exp(-0.5 * f_hat)
+}
+
+math_syntax <- paste0(
+  "math =~ 1*", marker, " + ", paste(non_m, collapse = " + "), "\n",
+  "i1 ~~ i2\ni2 ~~ i3\n"
+)
+
+fit_pooled_els <- cfa(math_syntax, data = els_cc, estimator = "MLR")
+fm_els  <- fitMeasures(fit_pooled_els,
+                       c("chisq.scaled", "df.scaled", "cfi.robust", "rmsea.robust", "srmr"))
+nci_els <- compute_nci(fit_pooled_els)
+
+fit_dmacs_els <- cfa(math_syntax, data = els_cc,
+                     estimator = "MLR", group = "male",
+                     group.equal   = "intercepts",
+                     group.partial = paste0(non_m, "~1"))
+dmacs_out_els <- lavaan_edm_dmacs(fit_dmacs_els, refGroup = "0", focGroup = "1")
+
+# ── Table 7 setup (ΔMean) ─────────────────────────────────────────────────────
+compute_delta_mean <- function(fit, items, dat,
+                               ref_group = "0", focal_group = "1",
+                               grp_col = "male") {
+  pe     <- parameterEstimates(fit)
+  groups <- lavInspect(fit, "group.label")
+  ref_g  <- which(groups == ref_group)
+  foc_g  <- which(groups == focal_group)
+
+  get_params <- function(g) {
+    pg  <- pe[pe$group == g, ]
+    lam <- setNames(pg$est[pg$op == "=~"], pg$rhs[pg$op == "=~"])
+    tau <- setNames(pg$est[pg$op == "~1" & pg$lhs %in% items],
+                    pg$lhs[pg$op == "~1" & pg$lhs %in% items])
+    list(lam = lam[items], tau = tau[items])
+  }
+  rp <- get_params(ref_g)
+  fp <- get_params(foc_g)
+
+  pe_f  <- pe[pe$group == foc_g, ]
+  mu_f  <- { r <- pe_f[pe_f$op == "~1" & !(pe_f$lhs %in% items), ]
+              if (nrow(r) > 0) r$est[1] else 0 }
+  var_f <- { r <- pe_f[pe_f$op == "~~" & pe_f$lhs == pe_f$rhs &
+                         !(pe_f$lhs %in% items), ]
+              if (nrow(r) > 0) r$est[1] else 1 }
+  sd_f <- sqrt(abs(var_f))
+
+  xi  <- seq(mu_f - 5 * sd_f, mu_f + 5 * sd_f, length.out = 2000)
+  dx  <- xi[2] - xi[1]
+  fxi <- dnorm(xi, mu_f, sd_f)
+
+  total_diff <- Reduce("+", lapply(items, function(it) {
+    (rp$tau[it] + rp$lam[it] * xi) - (fp$tau[it] + fp$lam[it] * xi)
+  }))
+  dm_raw <- sum(total_diff * fxi) * dx
+
+  sc_r <- rowSums(dat[dat[[grp_col]] == ref_group,   items])
+  sc_f <- rowSums(dat[dat[[grp_col]] == focal_group, items])
+  nr <- length(sc_r); nf <- length(sc_f)
+  sd_p <- sqrt(((nr - 1) * var(sc_r) + (nf - 1) * var(sc_f)) / (nr + nf - 2))
+  -dm_raw / sd_p
+}
+
+delta_d_els <- compute_delta_mean(fit_dmacs_els, m_items, els_cc)
+
+sc_m_els   <- rowSums(els_cc[els_cc$male == "1", m_items])
+sc_f_els   <- rowSums(els_cc[els_cc$male == "0", m_items])
+nm_els     <- length(sc_m_els)
+nf_els     <- length(sc_f_els)
+sd_p_els   <- sqrt(((nm_els - 1) * var(sc_m_els) + (nf_els - 1) * var(sc_f_els)) /
+                   (nm_els + nf_els - 2))
+obs_d_els  <- (mean(sc_m_els) - mean(sc_f_els)) / sd_p_els
+impact_els <- obs_d_els - delta_d_els
+dmacs_vals_els <- dmacs_out_els[non_m, "dmacs"]
+
+# Formatting helpers
+strip0 <- function(x, d = 2) sub("^0\\.", ".", formatC(x, digits = d, format = "f"))
+fmt_d  <- function(x, d = 2) {
+  s <- ifelse(x < 0, "$-$", "+")
+  paste0(s, sub("^0\\.", ".", formatC(abs(x), digits = d, format = "f")))
+}
+```
+
+**Abstract.** When measurement invariance (MI) testing produces a significant result, researchers often conclude that group comparisons are inadmissible. But statistical significance alone cannot convey whether detected noninvariance has meaningful practical consequences. This tutorial introduces two complementary effect size measures—dMACS (Nye & Drasgow, 2011), which quantifies item-level noninvariance, and $\Delta$Mean, which translates that noninvariance into an estimated bias in the observed group mean difference. An empirical example using five math self-efficacy items from the Educational Longitudinal Study of 2002 (ELS) illustrates each step, with annotated R code provided throughout.
+
+---
+
+## Introduction
+
+Measurement invariance (MI) is the assumption that a psychological scale operates equivalently across groups—that items carry the same factor loadings and intercepts for all respondents. When this assumption is violated, observed group mean differences may reflect not only true construct differences but also systematic measurement bias. Methodologists sometimes describe this situation as comparing apples to oranges.
+
+The standard approach to MI testing sequences confirmatory factor analysis (CFA) models from configural (same structure) to metric (equal loadings) to scalar (equal loadings and intercepts) and evaluates model fit degradation at each step using $\Delta\chi^2$ likelihood-ratio tests and global fit indices such as $\Delta$CFI and $\Delta$RMSEA. These tests are valuable for detecting noninvariance but have a critical limitation: in large samples, even trivially small parameter differences will produce statistically significant $\Delta\chi^2$ values. This makes the binary pass/fail verdict of traditional MI testing an unreliable guide to practical decisions.
+
+Effect sizes offer a principled remedy. Rather than asking *Is there noninvariance?*, they ask *How large is it, and what are its consequences?* In this paper, I introduce and demonstrate two such measures: dMACS, an item-level index (Nye & Drasgow, 2011), and $\Delta$Mean, which quantifies the scale-level bias attributable to noninvariance. R code using the `lavaan` and `lavaan_edm` packages is provided for each step.
+
+## Effect Sizes for Measurement Non-Invariance
+
+**dMACS.** Proposed by Nye and Drasgow (2011), dMACS (where MACS stands for mean and covariance structure) is an item-level effect size analogous to Cohen's *d*. It captures the expected *absolute* difference between two groups' item response functions, standardized by the item's pooled standard deviation:
+
+$$\text{dMACS}_i = \frac{\sqrt{E\!\left[(\hat{Y}_{iR} - \hat{Y}_{iF})^2 \mid \xi_F\right]}}{\text{SD}_{\text{pooled},i}}$$
+
+where $\hat{Y}_{iR}$ and $\hat{Y}_{iF}$ are the expected item responses under the reference (R) and focal (F) group models, evaluated by integrating over the focal group's latent distribution $\xi_F$. Benchmark values of $\geq .20$, $\geq .50$, and $\geq .80$ correspond to small, medium, and large effects, respectively (Nye et al., 2018). A marker item—one with loadings and intercepts constrained equal across groups for identification—is excluded from dMACS estimation.
+
+**$\Delta$Mean.** While dMACS describes noninvariance at the item level, it does not directly communicate the scale-level consequences for group comparisons. $\Delta$Mean addresses this by integrating summed item-level expected differences over the focal group's latent distribution to estimate the bias in the observed standardized mean difference (Cohen's *d*) attributable to noninvariance. This yields a useful decomposition:
+
+$$d_{\text{observed}} = \Delta\text{Mean} + \text{Impact}$$
+
+where $\Delta$Mean is the portion of the observed *d* driven by measurement bias and Impact reflects the true construct-level group difference.
+
+## Empirical Example
+
+**Data.** The data came from the Educational Longitudinal Study of 2002 (ELS), Wave 1, a nationally representative longitudinal survey of U.S. 10th-grade students. The analytic sample consisted of $N =$ `r N` students. Five math self-efficacy items (i1–i5) with a 1–4 response scale formed the scale of interest. The reference group was female ($n =$ `r n_f`) and the focal group was male ($n =$ `r n_m`).
+
+**Analytic Strategy.** I fit a one-factor CFA with correlated residuals between i1–i2 and i2–i3 (informed by modification indices) and tested MI in the standard configural → metric → scalar sequence using robust MLR estimation and FIML missing data handling. The following callout shows the full setup, including how to load the data and source the `lavaan_edm` package that powers both effect sizes.
+
+::: {.callout-note icon=false}
+## R: Setup
+
+```{r}
+#| echo: true
+#| eval: false
+library(lavaan)
+source("lavaan_edm.R")       # provides lavaan_edm_dmacs() and compute_delta_mean()
+source("data/prepare_data.R")
+
+m_items   <- paste0("i", 1:5)
+els_clean <- els[, c("stu_id", "sample", "sex", "race", m_items)]
+names(els_clean)[names(els_clean) == "sex"] <- "male"
+els_clean <- els_clean[!is.na(els_clean$male), ]
+# male: "0" = female (reference), "1" = male (focal)
+
+n_f <- sum(els_clean$male == "0")   # 7,638
+n_m <- sum(els_clean$male == "1")   # 7,545
+```
+:::
+
+**Traditional MI Results.** The configural model fit the data adequately (CFI = `r strip0(fm_config["cfi.robust"], 3)`, RMSEA = `r strip0(fm_config["rmsea.robust"])`). Loadings were largely invariant across gender (metric step: $\Delta$CFI = `r strip0(dcfi_mc, 3)`). The scalar step revealed significant intercept differences ($\Delta\chi^2$ = `r round(lrt_sm[2, "Chisq diff"], 2)`, $df$ = `r as.integer(lrt_sm[2, "Df diff"])`, $p < .001$, $\Delta$CFI = `r strip0(dcfi_sm, 3)`), indicating partial scalar noninvariance. In large samples, significant $\Delta\chi^2$ results are expected even for trivially small violations; effect sizes are therefore essential.
+
+::: {.callout-note icon=false}
+## R: Invariance Sequence and Fit Comparison
+
+```{r}
+#| echo: true
+#| eval: false
+els_mod <- '
+  math =~ i1 + i2 + i3 + i4 + i5
+  i1 ~~ i2; i2 ~~ i3
+'
+els_config <- cfa(els_mod, data = els_clean, group = "male",
+                  meanstructure = TRUE, missing = "FIML", se = "robust.mlr")
+els_metric <- cfa(els_mod, data = els_clean, group = "male",
+                  group.equal = "loadings",
+                  meanstructure = TRUE, missing = "FIML", se = "robust.mlr")
+els_scalar <- cfa(els_mod, data = els_clean, group = "male",
+                  group.equal = c("loadings", "intercepts"),
+                  meanstructure = TRUE, missing = "FIML", se = "robust.mlr")
+
+# CFI and RMSEA at each step
+fm_config <- fitMeasures(els_config, c("cfi.robust", "rmsea.robust"))
+# CFI = .982, RMSEA = .043
+
+# ΔCFI across steps (metric − configural; scalar − metric)
+dcfi_mc <- fitMeasures(els_metric, "cfi.robust") - fm_config["cfi.robust"]
+dcfi_sm <- fitMeasures(els_scalar, "cfi.robust") - fitMeasures(els_metric, "cfi.robust")
+
+# Scaled chi-square difference test: metric → scalar
+lavTestLRT(els_metric, els_scalar, method = "satorra.bentler.2010")
+```
+:::
+
+**Item-Level Effect Sizes.** Table 1 presents fit statistics for the pooled one-factor CFA and dMACS estimates for items i2–i5 (with i1 serving as the marker). All dMACS values fell below the small-effect benchmark of .20 (Nye et al., 2018), suggesting that intercept differences across gender groups, while statistically detectable, are small in magnitude.
+
+::: {.callout-note icon=false}
+## R: Pooled CFA Fit Statistics and dMACS
+
+```{r}
+#| echo: true
+#| eval: false
+# Complete cases required for MLR (vs. FIML above)
+els_cc <- els_clean[complete.cases(els_clean[, m_items]), ]
+
+# Marker item i1: loading fixed to 1 in both groups; same correlated residuals
+math_syntax <- 'math =~ 1*i1 + i2 + i3 + i4 + i5
+                i1 ~~ i2; i2 ~~ i3'
+
+# Single-group pooled CFA → χ², df, CFI, NCI, RMSEA, SRMR (Table 1, first row)
+fit_pooled <- cfa(math_syntax, data = els_cc, estimator = "MLR")
+fitMeasures(fit_pooled, c("chisq.scaled", "df.scaled",
+                          "cfi.robust", "rmsea.robust", "srmr"))
+
+# Multigroup model: only i1 intercept constrained; all others freed
+fit_anchor <- cfa(math_syntax, data = els_cc,
+                  estimator = "MLR", group = "male",
+                  group.equal   = "intercepts",
+                  group.partial = c("i2~1", "i3~1", "i4~1", "i5~1"))
+
+# dMACS for non-marker items i2–i5 (Table 1, item rows)
+lavaan_edm_dmacs(fit_anchor, refGroup = "0", focGroup = "1")
+```
+:::
+
+```{r}
+#| label: tbl-five
+#| tbl-cap: "One-Factor CFA Model Fit and Item-Level dMACS Results (ELS Math Self-Efficacy)"
+
+nf_cc <- sum(els_cc$male == "0")
+nm_cc <- sum(els_cc$male == "1")
+
+dmacs_fmt <- sapply(non_m, function(it)
+  strip0(dmacs_out_els[it, "dmacs"], 2))
+
+tbl5 <- data.frame(
+  ` ` = c("Math", paste0("\\hspace{1em}", non_m)),
+  `$\\chi^2$` = c(formatC(fm_els["chisq.scaled"], digits = 2, format = "f"), rep("", 4)),
+  df          = c(as.integer(fm_els["df.scaled"]), rep("", 4)),
+  CFI         = c(strip0(fm_els["cfi.robust"], 3), rep("", 4)),
+  NCI         = c(strip0(nci_els, 3), rep("", 4)),
+  RMSEA       = c(strip0(fm_els["rmsea.robust"], 2), rep("", 4)),
+  SRMR        = c(strip0(fm_els["srmr"], 2), rep("", 4)),
+  dMACS       = c("", dmacs_fmt),
+  check.names = FALSE
+)
+
+kbl(tbl5,
+    booktabs = TRUE,
+    escape   = FALSE,
+    align    = c("l", "r", "r", "r", "r", "r", "r", "r"),
+    col.names = c("", "$\\chi^2$", "$df$", "CFI", "NCI", "RMSEA", "SRMR", "dMACS")) |>
+  kable_styling(latex_options = c("hold_position"), font_size = 10) |>
+  row_spec(1, bold = TRUE) |>
+  footnote(
+    general = paste0(
+      "$n_{\\\\text{female}}$ = ", nf_cc, ", $n_{\\\\text{male}}$ = ", nm_cc, ". ",
+      "Marker item (i1) is excluded from dMACS. ",
+      "NCI = McDonald's (1989) $\\\\Gamma$. ",
+      "dMACS $\\\\geq$ .20 small, $\\\\geq$ .50 medium, $\\\\geq$ .80 large (Nye et al., 2018)."
+    ),
+    escape = FALSE,
+    general_title = ""
+  )
+```
+
+**Scale-Level Consequences.** Table 2 presents the $\Delta$Mean decomposition of the observed standardized mean difference. Each of the three quantities in the table has a distinct definition.
+
+*Observed d* is Cohen's *d* computed directly on each student's sum score across all five items (male $-$ female; positive $=$ males score higher):
+
+$$d_{\text{observed}} = \frac{\bar{X}_{\text{male}} - \bar{X}_{\text{female}}}{\text{SD}_{\text{pooled}}}$$
+
+This is what a researcher would report if they simply compared group means on the scale without any correction for noninvariance. Importantly, this is a *sum-score d*, not an average of item-level *d*'s. Because items are positively correlated, the sum-score pooled SD grows more slowly than the sum of individual item SDs, making the sum-score *d* slightly larger in magnitude than a naive item average would suggest.
+
+::: {.callout-note icon=false}
+## R: Observed *d*
+
+```{r}
+#| echo: true
+#| eval: false
+# Sum score for each student
+sc_m <- rowSums(els_cc[els_cc$male == "1", m_items])
+sc_f <- rowSums(els_cc[els_cc$male == "0", m_items])
+
+nm <- length(sc_m); nf <- length(sc_f)
+sd_p <- sqrt(((nm - 1)*var(sc_m) + (nf - 1)*var(sc_f)) / (nm + nf - 2))
+
+obs_d <- (mean(sc_m) - mean(sc_f)) / sd_p   # +0.30: males score higher
+```
+:::
+
+*$\Delta$Mean* answers the question: how much of the observed *d* would exist even if both groups had identical latent trait distributions? That portion is purely a measurement artifact. To compute it, the CFA model estimated separately for each group provides a loading ($\lambda_i$) and intercept ($\nu_i$) for each item. At a given latent level $\xi$, the expected item response for group $g$ is:
+
+$$\hat{Y}_{ig}(\xi) = \nu_{ig} + \lambda_{ig}\xi$$
+
+The difference between the two groups' expected responses *at the same latent level* captures noninvariance alone — true ability has been held constant:
+
+$$\hat{Y}_{iR}(\xi) - \hat{Y}_{iF}(\xi) = (\nu_{iR} - \nu_{iF}) + (\lambda_{iR} - \lambda_{iF})\xi$$
+
+Summing across all items and integrating over the focal group's (males') estimated latent distribution $f_M(\xi)$ gives the raw scale-level bias:
+
+$$\Delta\text{Mean}_{\text{raw}} = \int_{-\infty}^{\infty} \sum_{i=1}^{K} \left[(\nu_{iR} - \nu_{iF}) + (\lambda_{iR} - \lambda_{iF})\xi\right] \cdot f_M(\xi)\, d\xi$$
+
+This integral is evaluated numerically over a fine grid of 2,000 points spanning $\pm 5$ SDs of the focal group's latent distribution, then divided by the pooled sum-score SD to put it on the *d* scale.
+
+::: {.callout-note icon=false}
+## R: $\Delta$Mean
+
+```{r}
+#| echo: true
+#| eval: false
+# Parameters extracted from the marker-anchored multigroup model (fit_anchor above)
+# rp = reference (female) params; fp = focal (male) params
+# xi  = grid of 2,000 latent values; fxi = N(mu_male, sd_male) density at each point
+
+total_diff <- Reduce("+", lapply(m_items, function(it) {
+  (rp$tau[it] + rp$lam[it] * xi) -   # female expected response at xi
+  (fp$tau[it] + fp$lam[it] * xi)      # male   expected response at xi
+}))
+
+dm_raw  <- sum(total_diff * fxi) * dx   # numerical integration over xi
+delta_d <- -dm_raw / sd_p               # standardize; flip to male − female direction
+# delta_d = -0.04: noninvariance slightly penalizes males
+```
+:::
+
+*Impact* is defined by subtraction — it is the portion of the observed *d* that remains after the measurement bias is removed:
+
+$$\text{Impact} = d_{\text{observed}} - \Delta\text{Mean}$$
+
+::: {.callout-note icon=false}
+## R: Impact
+
+```{r}
+#| echo: true
+#| eval: false
+impact <- obs_d - delta_d
+# impact = 0.30 - (-0.04) = 0.34: estimated true construct advantage for males
+```
+:::
+
+The $\Delta$Mean value of `r fmt_d(delta_d_els)` is negative, meaning noninvariance slightly *penalizes* males in the observed score — some items carry higher intercepts for females, giving females a small boost unrelated to their latent math self-efficacy. As a consequence, the true construct advantage for males (Impact $=$ `r fmt_d(impact_els)`) is slightly larger than the raw observed gap ($d =$ `r fmt_d(obs_d_els)`). The noninvariance, while statistically significant, works in a direction that modestly understates the gender difference rather than inflating it.
+
+```{r}
+#| label: tbl-seven
+#| tbl-cap: "Effect of Noninvariance on Standardized Mean Score Differences by Gender (ELS Math Self-Efficacy)"
+
+dmacs_rng <- sprintf(".%02d\U2013.%02d",
+                     round(min(dmacs_vals_els) * 100),
+                     round(max(dmacs_vals_els) * 100))
+
+tbl7 <- data.frame(
+  Scale         = "Math",
+  `$\\Delta$Mean`  = fmt_d(delta_d_els),
+  Impact           = fmt_d(impact_els),
+  `Observed $d$`   = fmt_d(obs_d_els),
+  `dMACS range`    = dmacs_rng,
+  check.names = FALSE
+)
+
+kbl(tbl7,
+    booktabs = TRUE,
+    escape   = FALSE,
+    align    = c("l", "r", "r", "r", "r"),
+    col.names = c("", "$\\Delta$Mean", "Impact",
+                  "Observed $d$", "dMACS range")) |>
+  kable_styling(latex_options = c("hold_position"), font_size = 10) |>
+  footnote(
+    general = paste0(
+      "$n_{\\\\text{female}}$ = ", nf_els, ", $n_{\\\\text{male}}$ = ", nm_els, ". ",
+      "$\\\\Delta$Mean = bias in observed $d$ due to noninvariance; ",
+      "Impact = $d$ due to true trait difference; ",
+      "Observed $d$ = $\\\\Delta$Mean $+$ Impact. ",
+      "Positive values indicate males score higher."
+    ),
+    escape = FALSE,
+    general_title = ""
+  )
+```
+
+## Discussion
+
+Traditional MI testing is a hypothesis test: it tells us whether noninvariance is detectable, not whether it matters. In large samples, near-ubiquitous significance of $\Delta\chi^2$ tests means that a "non-invariant" verdict is nearly guaranteed, regardless of practical consequences. The effect sizes introduced here offer a more informative alternative. dMACS quantifies how differently each item functions across groups, in a metric interpretable alongside Cohen's *d*. $\Delta$Mean translates that item-level information into a direct estimate of bias in the observed group comparison.
+
+In this example, the scalar model failed conventional fit criteria, yet the dMACS values were all below the small-effect threshold, and $\Delta$Mean was modest relative to Impact. Researchers might reasonably conclude that, despite statistically significant noninvariance, the observed gender difference in math self-efficacy primarily reflects a true construct difference rather than measurement artifact. The R code for both effect sizes is publicly available at `github.com/alexm123/effect_sizes_mi`.
+
+## References
+
+Cohen, J. (2013). *Statistical power analysis for the behavioral sciences* (2nd ed.). Routledge.
+
+Nye, C. D., & Drasgow, F. (2011). Effect size indices for analyses of measurement equivalence: Understanding the practical importance of differences between groups. *Journal of Applied Psychology, 96*(5), 966–980.
+
+Nye, C. D., Bradburn, J., Olenick, J., Bialkowski, R., Mussel, P., & Roberts, B. W. (2018). How big are your g's? An examination of the magnitude of personality mean differences across groups. *Personnel Psychology, 72*(4), 1–32.
+
+Ock, J., McAbee, S. T., Mulfinger, E., & Oswald, F. L. (2019). The practical effects of measurement invariance: Gender invariance in two Big Five personality measures. *Assessment, 27*(8), 657–674.
+
+Schubeck, T., Oc, J., & McAbee, S. T. (2026). *lavaan_edm: Expected difference measures for lavaan CFA models* [R package]. https://github.com/TiziSchuh/ExpectedDifferenceMeasures
+
+## Appendix A: R Package Information
+
+All analyses were conducted in R using `lavaan` (Rosseel, 2012) for CFA, `semTools` for fit index comparisons, and `lavaan_edm` (Schubeck et al., 2026) for dMACS and $\Delta$Mean. The scale-level $\Delta$Mean function (`compute_delta_mean`) extends the existing `lavaan_edm` package and is available at the GitHub repository listed in the references.
+
+Rosseel, Y. (2012). lavaan: An R package for structural equation modeling. *Journal of Statistical Software, 48*(2), 1–36.
